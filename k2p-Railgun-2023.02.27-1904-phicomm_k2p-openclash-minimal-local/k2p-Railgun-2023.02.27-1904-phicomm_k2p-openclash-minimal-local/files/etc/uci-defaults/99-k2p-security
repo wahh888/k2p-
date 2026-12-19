@@ -1,0 +1,9 @@
+#!/bin/sh
+
+# Fresh builds start with an empty root password and no SSH listener.
+# LuCI will ask the administrator to set a password on first login.
+passwd -d root >/dev/null 2>&1 || true
+/etc/init.d/dropbear disable >/dev/null 2>&1 || true
+/etc/init.d/dropbear stop >/dev/null 2>&1 || true
+
+exit 0
