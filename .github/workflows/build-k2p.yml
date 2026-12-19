@@ -1,0 +1,114 @@
+name: Build Railgun for Phicomm K2P
+
+on:
+  workflow_dispatch:
+
+env:
+  REPO_URL: https://github.com/padavanonly/immortalwrt
+  REPO_COMMIT: f684e4f47e97713b1af6424ffcdea0d75c413cf0
+  FEEDS_CONF: feeds.conf.default
+  CONFIG_FILE: seeds/k2p.seed
+  DIY_P1_SH: diy/ramips_mt7621/phicomm_k2p/diy-before-feeds.sh
+  DIY_P2_SH: diy/ramips_mt7621/phicomm_k2p/diy-after-feeds.sh
+  OPENCLASH_COMMIT: dd9af916fa16a91335f79b8fb7abb48adde9fa24
+  UPLOAD_FIRMWARE: true
+  TZ: Asia/Shanghai
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout build configuration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential asciidoc binutils bzip2 gawk gettext git libncurses5-dev \
+            libz-dev patch python3 unzip zlib1g-dev lib32gcc1 libc6-dev-i386 \
+            flex uglifyjs gcc-multilib g++-multilib p7zip-full msmtp \
+            libssl-dev texinfo libglib2.0-dev xmlto qemu-utils upx libelf-dev \
+            autoconf automake libtool autopoint device-tree-compiler antlr3 gperf swig
+
+      - name: Prepare build directory
+        run: |
+          sudo mkdir -p /workdir
+          sudo chown "$USER:$GROUPS" /workdir
+      - name: Clone pinned ImmortalWrt source
+        working-directory: /workdir
+        run: |
+          git clone https://github.com/padavanonly/immortalwrt.git immortalwrt
+          git -C immortalwrt checkout --detach "$REPO_COMMIT"
+          test "$(git -C immortalwrt rev-parse HEAD)" = "$REPO_COMMIT"
+          ln -s /workdir/immortalwrt "$GITHUB_WORKSPACE/immortalwrt"
+
+      - name: Load feeds and OpenClash source
+        run: |
+          [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" immortalwrt/feeds.conf.default
+          chmod +x "$DIY_P1_SH"
+          cd immortalwrt
+          "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a -f
+
+      - name: Load configuration and security defaults
+        run: |
+          [ -e files ] && mv files immortalwrt/files
+          [ -e "$CONFIG_FILE" ] && mv "$CONFIG_FILE" immortalwrt/.config
+          chmod +x "$DIY_P2_SH"
+          cd immortalwrt
+          "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      - name: Download packages
+        run: |
+          cd immortalwrt
+          make defconfig
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile firmware
+        id: compile
+        run: |
+          cd immortalwrt
+          make -j"$(nproc)" || make -j1 V=s
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+          [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
+          echo "FILE_DATE=$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+
+      - name: Check K2P firmware size
+        run: |
+          max_bytes=$((15 * 1024 * 1024))
+          while IFS= read -r -d '' image; do
+            size=$(stat -c '%s' "$image")
+            if [ "$size" -ge "$max_bytes" ]; then
+              echo "K2P image exceeds the 15 MiB safety limit: $image ($size bytes)"
+              exit 1
+            fi
+          done < <(find immortalwrt/bin/targets -type f -name '*phicomm_k2p*.bin' -print0)
+
+      - name: Upload firmware artifact
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Railgun_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+          path: immortalwrt/bin/targets/*/*/*.bin
+          if-no-files-found: error
+
+      - name: Publish firmware release
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ format('{0}-phicomm_k2p-openclash-minimal', env.FILE_DATE) }}
+          generate_release_notes: true
+          files: immortalwrt/bin/targets/*/*/*.bin
